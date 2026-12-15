@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""clvar — Session-scoped verified variable helper for Claude Code shell-var-guard.
+
+Enables the 3-step shell variable protocol across isolated Claude Code Bash tool calls:
+  Step 1 (Set):    clvar set NAME 'value'
+                   clvar set-cmd [--single-line] [--line N] NAME -- CMD [ARGS...]
+                   clvar set-glob [--single] NAME -- 'pattern'
+  Step 2 (Verify): clvar verify [checks...] NAME [NAME2...]
+  Step 3 (Use):    set -euo pipefail
+                   <single simple command using "${NAME:?NAME is unset or empty}">
+"""
+
+from __future__ import annotations
+
+import glob as glob_mod
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Any, Dict, List, Optional, Tuple
+
+GUARD_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(GUARD_ROOT))
+
+import shell_analyzer  # noqa: E402
+import state_store  # noqa: E402
+
+
+HELP_TEXT = """Usage: clvar <subcommand> [options]
+
+Subcommands:
+  set [--allow-empty] NAME VALUE
+      Set a session variable to a literal value (marks UNVERIFIED).
+
+  set-cmd [--allow-empty] [--single-line] [--line N] [--no-strip] NAME -- CMD [ARGS...]
+      Run a single simple read-only command directly (no shell) and store stdout in NAME (marks UNVERIFIED).
+
+  set-glob [--allow-empty] [--single] [--recursive] NAME -- PATTERN
+      Expand a quoted glob pattern safely and store sorted match(es) in NAME (marks UNVERIFIED).
+
+  verify [--redact] [--allow-empty] [--single-line] [--expect VAL] [--regex PAT]
+         [--path-exists | --file-exists | --dir-exists] [--not-root] NAME [NAME2...]
+      Inspect live runtime value(s), run checks, and mark verified upon exit 0.
+
+  list
+      Show all session variables and verification status.
+
+  unset NAME [NAME2...]
+      Remove session variable(s) and clear verification state.
+"""
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"clvar error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def get_session_id() -> str:
+    sid = os.environ.get("CLAUDE_VAR_GUARD_SESSION", "").strip()
+    if not sid:
+        die(
+            "CLAUDE_VAR_GUARD_SESSION is not set. "
+            "The SessionStart hook must initialize this session before using clvar "
+            "(start or resume a Claude Code session)."
+        )
+    return sid
+
+
+def validate_target_name(name: str) -> None:
+    if not shell_analyzer.is_valid_var_name(name):
+        die(f"invalid variable name {name!r} (must match [A-Za-z_][A-Za-z0-9_]*)")
+    if shell_analyzer.is_protected_var_name(name):
+        die(f"variable name {name!r} is protected and cannot be modified via clvar")
+
+
+def redact_value(val: str) -> str:
+    digest = state_store.sha256_str(val)[:12]
+    n = len(val)
+    if n == 0:
+        return f"<empty> (sha256:{digest})"
+    if n >= 12:
+        return f"'{val[:3]}...{val[-3:]}' (redacted, sha256:{digest})"
+    return f"<redacted {n} chars> (sha256:{digest})"
+
+
+def value_warnings(name: str, val: str, redacted: bool) -> List[str]:
+    notes: List[str] = []
+    if not val:
+        notes.append("value is EMPTY")
+        return notes
+    if "\n" in val:
+        notes.append(f"value contains multiple lines ({val.count(chr(10)) + 1} lines)")
+    if val != val.strip():
+        notes.append("value has leading or trailing whitespace")
+    if not redacted:
+        resolved = ""
+        try:
+            if val.startswith("/"):
+                resolved = os.path.realpath(val)
+        except OSError:
+            resolved = ""
+        home = os.environ.get("HOME", "")
+        if val.strip() == "/" or resolved == "/":
+            notes.append("WARNING: value resolves to filesystem root '/'!")
+        elif home and (val.rstrip("/") == home.rstrip("/") or resolved == home.rstrip("/")):
+            notes.append(f"WARNING: value resolves to HOME directory '{home}'!")
+        if any(c in val for c in ("*", "?", "[", "$", "`", ";", "|")):
+            notes.append("note: value contains shell/glob metacharacters (always keep double-quoted)")
+    return notes
+
+
+def cmd_set(args: List[str]) -> int:
+    sid = get_session_id()
+    allow_empty = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--allow-empty":
+            allow_empty = True
+            i += 1
+        elif a == "--":
+            i += 1
+            break
+        elif a.startswith("-"):
+            die(f"unknown option for 'clvar set': {a}")
+        else:
+            break
+
+    rem = args[i:]
+    # Support optional `--` between NAME and VALUE too: `clvar set NAME -- -val`
+    if len(rem) == 3 and rem[1] == "--":
+        name, val = rem[0], rem[2]
+    elif len(rem) == 2:
+        name, val = rem[0], rem[1]
+    else:
+        die("usage: clvar set [--allow-empty] NAME VALUE")
+
+    validate_target_name(name)
+    if val == "" and not allow_empty:
+        die(f"refusing to set {name} to empty string without --allow-empty")
+
+    entry = state_store.set_session_var(sid, name, val, allow_empty=allow_empty)
+    print(
+        f"SET {name} (unverified, {entry['bytes']} bytes, {entry['lines']} line(s)). "
+        f"Next step: clvar verify {name}"
+    )
+    return 0
+
+
+def cmd_set_cmd(args: List[str]) -> int:
+    sid = get_session_id()
+    allow_empty = False
+    single_line = False
+    no_strip = False
+    pick_line: Optional[int] = None
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--allow-empty":
+            allow_empty = True
+            i += 1
+        elif a == "--single-line":
+            single_line = True
+            i += 1
+        elif a == "--no-strip":
+            no_strip = True
+            i += 1
+        elif a == "--line":
+            if i + 1 >= len(args):
+                die("--line requires an integer index (1-based or negative like -1)")
+            try:
+                pick_line = int(args[i + 1])
+            except ValueError:
+                die(f"--line expects an integer, got {args[i + 1]!r}")
+            if pick_line == 0:
+                die("--line is 1-based (use 1 for first line, -1 for last line)")
+            i += 2
+        elif a == "--":
+            die("missing variable NAME before '--' (usage: clvar set-cmd [opts] NAME -- CMD [ARGS...])")
+        elif a.startswith("-"):
+            die(f"unknown option for 'clvar set-cmd': {a}")
+        else:
+            break
+
+    if i >= len(args):
+        die("usage: clvar set-cmd [--allow-empty] [--single-line] [--line N] NAME -- CMD [ARGS...]")
+    name = args[i]
+    validate_target_name(name)
+    i += 1
+
+    if i >= len(args) or args[i] != "--":
+        die("clvar set-cmd requires '--' between NAME and CMD")
+    cmd_argv = args[i + 1:]
+    if not cmd_argv:
+        die("clvar set-cmd requires a command after '--'")
+
+    err = shell_analyzer.validate_set_cmd_target(cmd_argv)
+    if err:
+        die(err)
+
+    try:
+        proc = subprocess.run(
+            cmd_argv,
+            shell=False,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        die(f"command not found: {cmd_argv[0]!r}")
+    except OSError as exc:
+        die(f"failed to execute {cmd_argv[0]!r}: {exc}")
+
+    if proc.returncode != 0:
+        stderr_preview = proc.stderr.strip()
+        msg = f"command {cmd_argv[0]!r} failed with exit code {proc.returncode}"
+        if stderr_preview:
+            msg += f": {stderr_preview}"
+        die(msg, code=proc.returncode)
+
+    val = proc.stdout
+    if not no_strip:
+        val = val.rstrip("\n")
+
+    if pick_line is not None:
+        lines = val.splitlines()
+        if not lines:
+            die(f"command produced no lines; cannot select --line {pick_line}")
+        idx = (pick_line - 1) if pick_line > 0 else (len(lines) + pick_line)
+        if idx < 0 or idx >= len(lines):
+            die(f"--line {pick_line} out of range (command produced {len(lines)} line(s))")
+        val = lines[idx]
+
+    if single_line and "\n" in val:
+        line_count = len(val.splitlines())
+        die(f"expected --single-line output for {name}, but command produced {line_count} lines")
+
+    if val == "" and not allow_empty:
+        die(f"command produced empty output for {name} (pass --allow-empty if empty is intended)")
+
+    entry = state_store.set_session_var(sid, name, val, allow_empty=allow_empty)
+    print(
+        f"SET {name} from {cmd_argv[0]!r} (unverified, {entry['bytes']} bytes, {entry['lines']} line(s)). "
+        f"Next step: clvar verify {name}"
+    )
+    return 0
+
+
+def cmd_set_glob(args: List[str]) -> int:
+    sid = get_session_id()
+    allow_empty = False
+    single = False
+    recursive = False
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--allow-empty":
+            allow_empty = True
+            i += 1
+        elif a == "--single":
+            single = True
+            i += 1
+        elif a == "--recursive":
+            recursive = True
+            i += 1
+        elif a == "--":
+            die("missing variable NAME before '--' (usage: clvar set-glob [opts] NAME -- PATTERN)")
+        elif a.startswith("-"):
+            die(f"unknown option for 'clvar set-glob': {a}")
+        else:
+            break
+
+    if i >= len(args):
+        die("usage: clvar set-glob [--allow-empty] [--single] [--recursive] NAME -- PATTERN")
+    name = args[i]
+    validate_target_name(name)
+    i += 1
+
+    if i >= len(args) or args[i] != "--":
+        die("clvar set-glob requires '--' between NAME and PATTERN")
+    if i + 2 != len(args):
+        die("clvar set-glob accepts exactly one quoted PATTERN after '--'")
+    pattern = args[i + 1]
+
+    matches = sorted(glob_mod.glob(pattern, recursive=recursive))
+    if single and len(matches) != 1:
+        die(f"glob {pattern!r} matched {len(matches)} path(s), expected exactly 1 (--single)")
+    if not matches and not allow_empty:
+        die(f"glob {pattern!r} matched 0 paths (pass --allow-empty if empty is intended)")
+
+    val = "\n".join(matches)
+    entry = state_store.set_session_var(sid, name, val, allow_empty=allow_empty)
+    print(
+        f"SET {name} from glob {pattern!r} ({len(matches)} match(es), unverified, {entry['bytes']} bytes). "
+        f"Next step: clvar verify {name}"
+    )
+    return 0
+
+
+def cmd_verify(args: List[str]) -> int:
+    sid = get_session_id()
+    state_store.clear_pending_verify(sid)
+
+    redact = False
+    allow_empty = False
+    single_line = False
+    expect: Optional[str] = None
+    regex_pat: Optional[str] = None
+    path_exists = False
+    file_exists = False
+    dir_exists = False
+    not_root = False
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--redact":
+            redact = True
+            i += 1
+        elif a == "--allow-empty":
+            allow_empty = True
+            i += 1
+        elif a == "--single-line":
+            single_line = True
+            i += 1
+        elif a == "--path-exists":
+            path_exists = True
+            i += 1
+        elif a == "--file-exists":
+            file_exists = True
+            i += 1
+        elif a == "--dir-exists":
+            dir_exists = True
+            i += 1
+        elif a == "--not-root":
+            not_root = True
+            i += 1
+        elif a == "--expect":
+            if i + 1 >= len(args):
+                die("--expect requires a value")
+            expect = args[i + 1]
+            i += 2
+        elif a == "--regex":
+            if i + 1 >= len(args):
+                die("--regex requires a pattern")
+            regex_pat = args[i + 1]
+            i += 2
+        elif a == "--":
+            i += 1
+            break
+        elif a.startswith("-"):
+            die(f"unknown option for 'clvar verify': {a}")
+        else:
+            break
+
+    names = args[i:]
+    if not names:
+        die("usage: clvar verify [options] NAME [NAME2...]")
+
+    for name in names:
+        if not shell_analyzer.is_valid_var_name(name):
+            die(f"invalid variable name {name!r}")
+
+    compiled_re = None
+    if regex_pat is not None:
+        try:
+            compiled_re = re.compile(regex_pat)
+        except re.error as exc:
+            die(f"invalid --regex {regex_pat!r}: {exc}")
+
+    session_values = state_store.load_session_values(sid)
+    pending_entries: Dict[str, Dict[str, Any]] = {}
+    output_blocks: List[str] = []
+
+    for name in names:
+        in_session = name in session_values
+        in_env = name in os.environ
+
+        if not in_env:
+            if in_session:
+                die(
+                    f"variable {name!r} exists in session store but is not exported in the live shell "
+                    "(ensure SessionStart initialized CLAUDE_ENV_FILE by restarting/resuming the session)"
+                )
+            die(f"variable {name!r} is UNSET in the live shell environment")
+
+        val = os.environ[name]
+        if in_session and val != session_values[name]:
+            die(
+                f"variable {name!r} in live environment differs from session store "
+                f"(live len={len(val)}, store len={len(session_values[name])}); re-set with 'clvar set'"
+            )
+
+        source = "session-var" if in_session else "inherited-env"
+
+        if val == "" and not allow_empty:
+            die(f"variable {name!r} is EMPTY (pass --allow-empty if an empty value is genuinely intended)")
+        if single_line and "\n" in val:
+            die(f"variable {name!r} has multiple lines ({len(val.splitlines())}), failed --single-line")
+        if expect is not None and val != expect:
+            shown = redact_value(val) if redact else repr(val)
+            die(f"variable {name!r} failed --expect: got {shown}, expected {expect!r}")
+        if compiled_re is not None and compiled_re.search(val) is None:
+            shown = redact_value(val) if redact else repr(val)
+            die(f"variable {name!r} failed --regex {regex_pat!r}: value is {shown}")
+        if path_exists and not os.path.exists(val):
+            die(f"variable {name!r} failed --path-exists: path does not exist ({val!r})")
+        if file_exists and not os.path.isfile(val):
+            die(f"variable {name!r} failed --file-exists: regular file does not exist ({val!r})")
+        if dir_exists and not os.path.isdir(val):
+            die(f"variable {name!r} failed --dir-exists: directory does not exist ({val!r})")
+        if not_root:
+            try:
+                if val.strip() == "/" or os.path.realpath(val) == "/":
+                    die(f"variable {name!r} failed --not-root: resolves to '/'")
+            except OSError:
+                pass
+
+        byte_len = len(val.encode("utf-8", errors="surrogateescape"))
+        line_count = val.count("\n") + (1 if val else 0)
+        digest = state_store.sha256_str(val)
+
+        header = f"VERIFIED {name} (redacted)" if redact else f"VERIFIED {name}"
+        shown_val = redact_value(val) if redact else repr(val)
+        lines = [
+            header,
+            f"  source: {source}",
+            f"  length: {byte_len} bytes ({line_count} line(s))",
+            f"  value:  {shown_val}",
+        ]
+        for w in value_warnings(name, val, redact):
+            lines.append(f"  note:   {w}")
+        output_blocks.append("\n".join(lines))
+
+        pending_entries[name] = {
+            "sha256": digest,
+            "source": source,
+            "allow_empty": allow_empty,
+            "redacted": redact,
+        }
+
+    state_store.write_pending_verify(sid, pending_entries)
+    print("\n".join(output_blocks))
+    return 0
+
+
+def cmd_list(_args: List[str]) -> int:
+    sid = get_session_id()
+    state = state_store.load_state(sid)
+    session_vars = state.get("session_vars", {})
+    verified = state.get("verified", {})
+    all_names = sorted(set(session_vars.keys()) | set(verified.keys()))
+    if not all_names:
+        print("(no session or verified variables recorded)")
+        return 0
+    for name in all_names:
+        is_ok, allow_empty, _ = state_store.is_var_currently_verified(sid, name, state=state)
+        sv = session_vars.get(name)
+        vr = verified.get(name)
+        src = "session-var" if sv is not None else "inherited-env"
+        status = "VERIFIED" if is_ok else ("STALE" if vr is not None else "UNVERIFIED")
+        extra: List[str] = [src]
+        if sv is not None:
+            extra.append(f"{sv.get('bytes', '?')} bytes")
+        if vr and vr.get("redacted"):
+            extra.append("redacted")
+        if allow_empty:
+            extra.append("allow-empty")
+        print(f"{name}: {status} ({', '.join(extra)})")
+    return 0
+
+
+def cmd_unset(args: List[str]) -> int:
+    sid = get_session_id()
+    names = args[1:] if args and args[0] == "--" else args
+    if not names:
+        die("usage: clvar unset NAME [NAME2...]")
+    for name in names:
+        validate_target_name(name)
+    removed = state_store.unset_session_vars(sid, names)
+    if removed:
+        print(f"UNSET: {', '.join(removed)}")
+    else:
+        print("UNSET: (none of the specified variables were set in session store)")
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(HELP_TEXT.rstrip())
+        return 0
+    sub, rest = argv[0], argv[1:]
+    if sub == "set":
+        return cmd_set(rest)
+    if sub == "set-cmd":
+        return cmd_set_cmd(rest)
+    if sub == "set-glob":
+        return cmd_set_glob(rest)
+    if sub == "verify":
+        return cmd_verify(rest)
+    if sub == "list":
+        return cmd_list(rest)
+    if sub == "unset":
+        return cmd_unset(rest)
+    die(f"unknown subcommand {sub!r} (run 'clvar --help')")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
